@@ -6,10 +6,10 @@ WidgetMetadata = {
   title: "全网VOD全局资源",
   description: "给首页 TMDB 榜单详情页提供全局在线播放源：并发检索厂长、百度、优质1080、金鹰、暴风、非凡、魔都 7 个实测高速+老片老番覆盖源，自动匹配季集并返回直链 m3u8。",
   author: "wrs0918",
-  version: "1.2.1",
+  version: "1.3.0",
   requiredVersion: "0.0.1",
   site: "https://github.com/wrs0918/rex-widgets",
-  detailCacheDuration: 300,
+  detailCacheDuration: 0,
   globalParams: [
     {
       name: "enabledSources",
@@ -25,7 +25,7 @@ WidgetMetadata = {
       title: "全网VOD播放线路",
       functionName: "loadResource",
       type: "stream",
-      cacheDuration: 300,
+      cacheDuration: 0,
       params: []
     }
   ]
@@ -51,7 +51,7 @@ const CN_NUM_MAP = {
 };
 
 const BAD_TYPE_RE = /短剧|爽剧|脑洞|伦理|福利|写真|解说|预告|花絮|资讯|体育|足球|篮球/;
-const BAD_EP_RE = /预告|花絮|彩蛋|先导|pv|cm|sp|特辑|幕后|宣传|纯享|加更|精编|熟人局|陪看|超前|reaction|衍生|直播独家/i;
+const BAD_EP_RE = /预告|花絮|彩蛋|先导|pv|cm|sp|特辑|幕后|宣传|纯享|加更|精编|熟人局|陪看|超前|reaction|衍生|直播|发布会|档案|直拍|专访|立意片|悄悄话|尊享|剧透|看点|抢先看|彩排|vlog|饭拍|未播|会员|加长|升级|切片|舞台|探班|番外|揭秘|陪你看|高分|沉浸版|收工了|后采|复盘/i;
 const BUNDLE_EP_RE = /第?\s*\d+\s*[-~—至]\s*\d+\s*[集话話期]/;
 
 function cnToInt(str) {
@@ -143,6 +143,83 @@ function parsePlayGroups(vod) {
   return groups;
 }
 
+function extractDateYMD(label) {
+  const m = String(label || "").match(/((?:19|20)\d{2})[-./]?(\d{2})[-./]?(\d{2})/);
+  if (!m) return 0;
+  const y = parseInt(m[1], 10);
+  const mo = parseInt(m[2], 10);
+  const d = parseInt(m[3], 10);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+  return y * 10000 + mo * 100 + d;
+}
+
+function ymdToEpochDay(ymd) {
+  if (!ymd || ymd < 19000101) return 0;
+  const y = Math.floor(ymd / 10000);
+  const m = Math.floor((ymd % 10000) / 100);
+  const d = ymd % 100;
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+function partOrderRank(label) {
+  const s = String(label || "");
+  if (/下|\(二\)|（二）|\(2\)/.test(s)) return 2;
+  if (/\(三\)|（三）|\(3\)/.test(s)) return 3;
+  if (/\(四\)|（四）|\(4\)/.test(s)) return 4;
+  if (/\(五\)|（五）|\(5\)/.test(s)) return 5;
+  if (/\(六\)|（六）|\(6\)/.test(s)) return 6;
+  if (/上2|下2/.test(s)) return 2;
+  if (/上1|上|\(一\)|（一）|\(1\)/.test(s)) return 1;
+  return 0;
+}
+
+function isDateLabeledList(pool) {
+  if (!pool || pool.length < 2) return false;
+  let dated = 0;
+  for (const ep of pool) {
+    if (extractDateYMD(ep.label) > 0) dated++;
+  }
+  return dated >= Math.ceil(pool.length * 0.5);
+}
+
+function clusterDateEpisodes(pool) {
+  // 按日期升序，把同一天或相邻 <= 3 天的连续拆集（上/下/(一)/(二)/次日下集）聚合成同一个“播期”
+  const dated = [];
+  for (const ep of pool) {
+    const ymd = extractDateYMD(ep.label);
+    if (ymd > 0) {
+      dated.push({ ep, ymd, day: ymdToEpochDay(ymd) });
+    }
+  }
+  if (!dated.length) return [];
+  dated.sort((a, b) => {
+    if (a.ymd !== b.ymd) return a.ymd - b.ymd;
+    return partOrderRank(a.ep.label) - partOrderRank(b.ep.label);
+  });
+
+  const clusters = [];
+  for (const item of dated) {
+    const last = clusters[clusters.length - 1];
+    if (!last || (item.day - last.startDay) > 3) {
+      clusters.push({ startYmd: item.ymd, startDay: item.day, items: [item] });
+    } else {
+      last.items.push(item);
+    }
+  }
+  return clusters;
+}
+
+function pickBestInCluster(items) {
+  const sorted = items.slice().sort((a, b) => {
+    // 同一播期组内优先最早首播日（正片首播日，避免挑到周末加更/收工篇），同日再按 正片 > 上/(一) > 下/(二)
+    if (a.ymd !== b.ymd) return a.ymd - b.ymd;
+    const rDiff = partOrderRank(a.ep.label) - partOrderRank(b.ep.label);
+    if (rDiff !== 0) return rDiff;
+    return a.ep.label.length - b.ep.label.length;
+  });
+  return sorted[0].ep;
+}
+
 function parseEpisodeNum(label) {
   const s = String(label || "").trim();
   if (!s || BAD_EP_RE.test(s) || BUNDLE_EP_RE.test(s)) return -1;
@@ -161,7 +238,7 @@ function parseEpisodeNum(label) {
     const n = parseInt(m[1], 10);
     if (n > 0 && n < 2000) return n;
   }
-  // 纯8位日期（如 20240815、20250711上）返回 0，交由日期/顺序兜底处理
+  // 纯8位日期（如 20240815、20250711上）返回 0，交由日期匹配/播期聚类处理
   if (/(?:19|20)\d{6}/.test(s)) return 0;
   m = s.match(/^0*(\d{1,4})\s*[集话話期回]?$/);
   if (m) {
@@ -194,32 +271,60 @@ function pickEpisode(episodes, isTV, targetEp, airDate) {
     return best || episodes[0];
   }
 
-  // 剧集/动漫/综艺：先剔除花絮/纯享/加更/短剧合集(第1-20集)
+  // 剧集/动漫/综艺：先剔除花絮/纯享/加更/直拍/发布会/短剧合集
   const valid = episodes.filter(ep => !BAD_EP_RE.test(ep.label) && !BUNDLE_EP_RE.test(ep.label));
   const pool = valid.length > 0 ? valid : episodes.filter(ep => !BUNDLE_EP_RE.test(ep.label));
   if (!pool.length) return null;
 
-  // 1. 精确集号/期号匹配（若拆成上下集，优先选“上”或“(一)”或无后缀正片）
+  const isDated = isDateLabeledList(pool);
+
+  // 1. 综艺精确播出日期匹配（最高优先级：来自 TMDB 该集 air_date，±2 天窗口防跨零点/次日上线）
+  if (airDate && isDated) {
+    const targetYmd = extractDateYMD(airDate);
+    if (targetYmd > 0) {
+      const targetDay = ymdToEpochDay(targetYmd);
+      const near = [];
+      for (const ep of pool) {
+        const ymd = extractDateYMD(ep.label);
+        if (ymd > 0) {
+          const diff = Math.abs(ymdToEpochDay(ymd) - targetDay);
+          if (diff <= 2) {
+            near.push({ ep, ymd, diff });
+          }
+        }
+      }
+      if (near.length > 0) {
+        near.sort((a, b) => {
+          if (a.diff !== b.diff) return a.diff - b.diff;
+          const rDiff = partOrderRank(a.ep.label) - partOrderRank(b.ep.label);
+          if (rDiff !== 0) return rDiff;
+          return a.ep.label.length - b.ep.label.length;
+        });
+        return near[0].ep;
+      }
+    }
+  }
+
+  // 2. 精确集号/期号匹配（如 第02集 / 20260501第2期）
   const exactMatches = pool.filter(ep => parseEpisodeNum(ep.label) === targetEp);
   if (exactMatches.length > 0) {
     exactMatches.sort((a, b) => {
-      const aRank = /下|\(二\)|（二）|\(三\)/.test(a.label) ? 2 : (/上|\(一\)|（一）/.test(a.label) ? 1 : 0);
-      const bRank = /下|\(二\)|（二）|\(三\)/.test(b.label) ? 2 : (/上|\(一\)|（一）/.test(b.label) ? 1 : 0);
-      return aRank - bRank;
+      const rDiff = partOrderRank(a.label) - partOrderRank(b.label);
+      if (rDiff !== 0) return rDiff;
+      return a.label.length - b.label.length;
     });
     return exactMatches[0];
   }
 
-  // 2. 综艺日期匹配（若传入了该期播出日期 YYYY-MM-DD）
-  if (airDate) {
-    const ymd = String(airDate).replace(/[^0-9]/g, "").slice(0, 8);
-    if (ymd.length === 8) {
-      const byDate = pool.find(ep => ep.label.includes(ymd));
-      if (byDate) return byDate;
+  // 3. 日期型综艺播期聚类兜底（把同一周/3天内的 上/下/(一)/(二) 合并为一期，彻底避免切第2/3集还在第一期日期）
+  if (isDated) {
+    const clusters = clusterDateEpisodes(pool);
+    if (targetEp >= 1 && targetEp <= clusters.length) {
+      return pickBestInCluster(clusters[targetEp - 1].items);
     }
   }
 
-  // 3. 日期型/顺序型兜底：若该列表是日期型综艺（parseEpisodeNum===0），按播出顺序取第 targetEp 期
+  // 4. 普通顺序列表兜底
   if (targetEp >= 1 && targetEp <= pool.length) {
     const candidate = pool[targetEp - 1];
     const parsed = parseEpisodeNum(candidate.label);
@@ -366,20 +471,48 @@ async function querySource(src, keywords, ctx) {
     }
   }
 
-  let bestResult = null;
+  let bestMatch = null;
   for (const vod of allItems) {
     const groups = parsePlayGroups(vod);
     if (!groups.length) continue;
     const episodes = groups[0].episodes;
     const score = scoreCandidate(vod, ctx, episodes);
     if (score < 20) continue;
-    const ep = pickEpisode(episodes, ctx.isTV, ctx.episode, ctx.airDate);
-    if (!ep) continue;
-    if (!bestResult || score > bestResult.score) {
-      bestResult = { src, vod, ep, score };
+    if (!bestMatch || score > bestMatch.score) {
+      bestMatch = { src, vod, episodes, score };
     }
   }
-  return bestResult;
+  return bestMatch;
+}
+
+async function resolveEpisodeAirDateFromTmdb(tmdbId, baseTitle, season, episode) {
+  if (typeof Widget === "undefined" || !Widget.tmdb || typeof Widget.tmdb.get !== "function") {
+    return "";
+  }
+  try {
+    let tid = tmdbId;
+    if (!tid && baseTitle) {
+      const searchRes = await Widget.tmdb.get("/search/tv", {
+        params: { query: baseTitle, language: "zh-CN" }
+      });
+      const sd = searchRes && searchRes.data ? searchRes.data : searchRes;
+      const results = (sd && Array.isArray(sd.results)) ? sd.results : [];
+      if (results.length > 0) {
+        const normTarget = normalizeTitle(baseTitle);
+        const exact = results.find(r => normalizeTitle(r.name || r.original_name || "") === normTarget);
+        tid = (exact || results[0]).id;
+      }
+    }
+    if (!tid) return "";
+    const epRes = await Widget.tmdb.get(`/tv/${tid}/season/${season}/episode/${episode}`, {
+      params: { language: "zh-CN" }
+    });
+    const ed = epRes && epRes.data ? epRes.data : epRes;
+    if (ed && ed.air_date) {
+      return String(ed.air_date).trim();
+    }
+  } catch (_) {}
+  return "";
 }
 
 function buildSearchKeywords(ctx) {
@@ -471,7 +604,29 @@ async function loadResource(params) {
     activeSources.map(src => querySource(src, keywords, ctx).catch(() => null))
   );
 
-  const hits = settled.filter(Boolean);
+  const matchedSources = settled.filter(Boolean);
+
+  // 如果检测到是日期型综艺列表且尚未拿到 airDate，按需从 TMDB 查该集精确首播日期（仅综艺触发，剧集/动漫零开销）
+  if (ctx.isTV && !ctx.airDate && matchedSources.some(m => isDateLabeledList(m.episodes))) {
+    const tmdbAirDate = await resolveEpisodeAirDateFromTmdb(
+      p.tmdbId || p.tmdb_id,
+      ctx.baseTitle,
+      ctx.season,
+      ctx.episode
+    );
+    if (tmdbAirDate) {
+      ctx.airDate = tmdbAirDate;
+      console.log(`[VOD全局资源] TMDB 播期锚定: S${ctx.season}E${ctx.episode} -> ${tmdbAirDate}`);
+    }
+  }
+
+  const hits = [];
+  for (const m of matchedSources) {
+    const ep = pickEpisode(m.episodes, ctx.isTV, ctx.episode, ctx.airDate);
+    if (ep) {
+      hits.push({ src: m.src, vod: m.vod, ep, score: m.score });
+    }
+  }
   // 综合匹配度 + 源优先级排序
   hits.sort((a, b) => {
     if (Math.abs(b.score - a.score) >= 20) return b.score - a.score;

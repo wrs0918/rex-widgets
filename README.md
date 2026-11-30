@@ -9,7 +9,7 @@
 ### 1. 全网 VOD 全局资源（`vod-global-stream.js`）
 
 - **模块 ID**：`custom.vod.global.stream`
-- **当前版本**：`1.2.1`
+- **当前版本**：`1.3.0`
 - **类型**：纯 `stream` 全局资源模块（`loadResource`）
 - **在线添加链接（Raw）**：
   ```text
