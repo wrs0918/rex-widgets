@@ -6,7 +6,7 @@ WidgetMetadata = {
   title: "全网VOD全局资源",
   description: "给首页 TMDB 榜单详情页提供全局在线播放源：并发检索厂长、百度、优质1080、金鹰、暴风、非凡、魔都 7 个实测高速+老片老番覆盖源，自动匹配季集并返回直链 m3u8。",
   author: "wrs0918",
-  version: "1.2.0",
+  version: "1.2.1",
   requiredVersion: "0.0.1",
   site: "https://github.com/wrs0918/rex-widgets",
   detailCacheDuration: 300,
@@ -17,13 +17,6 @@ WidgetMetadata = {
       type: "input",
       value: "",
       description: "逗号分隔：changzhang,baidu,yz1080,jinying,baofeng,feifan,modu；留空默认启用全部 7 个源"
-    },
-    {
-      name: "timeoutMs",
-      title: "单源超时(毫秒)",
-      type: "input",
-      value: "5500",
-      description: "单个源请求超时阈值，默认 5500ms，避免个别慢源拖慢详情页加载"
     }
   ],
   modules: [
@@ -331,28 +324,26 @@ function parseResponseJson(resp) {
   return typeof d === "object" ? d : null;
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs) {
-  const fetchPromise = Widget.http.get(url, {
+// 注意：Rex 使用 JavaScriptCore (JSContext) 沙箱，不提供浏览器 setTimeout；
+// 请求超时由 Rex 原生 URLSession 统一控制，严禁在此调用 setTimeout。
+async function fetchJson(url) {
+  const resp = await Widget.http.get(url, {
     headers: {
       "User-Agent": UA,
       "Accept": "application/json, text/plain, */*"
     }
   });
-  const timerPromise = new Promise((_, reject) => {
-    setTimeout(() => reject(new Error("timeout")), timeoutMs);
-  });
-  const resp = await Promise.race([fetchPromise, timerPromise]);
   return parseResponseJson(resp);
 }
 
-async function querySource(src, keywords, ctx, timeoutMs) {
+async function querySource(src, keywords, ctx) {
   const allItems = [];
   const seenIds = new Set();
 
   for (const kw of keywords) {
     const url = `${src.api}?ac=detail&wd=${encodeURIComponent(kw)}`;
     try {
-      const json = await fetchJsonWithTimeout(url, timeoutMs);
+      const json = await fetchJson(url);
       const list = (json && Array.isArray(json.list)) ? json.list : [];
       for (const item of list) {
         const key = String(item.vod_id || item.vod_name || "");
@@ -370,8 +361,8 @@ async function querySource(src, keywords, ctx, timeoutMs) {
         });
         if (hasStrong) break;
       }
-    } catch (_) {
-      // 单次关键词失败直接跳过
+    } catch (err) {
+      console.log(`[VOD全局资源] ${src.name} 请求异常:`, err && err.message ? err.message : String(err));
     }
   }
 
@@ -412,20 +403,40 @@ function buildSearchKeywords(ctx) {
   return list.slice(0, 3);
 }
 
+async function resolveTitleFromTmdb(tmdbId, isTV) {
+  if (!tmdbId || typeof Widget === "undefined" || !Widget.tmdb || typeof Widget.tmdb.get !== "function") {
+    return "";
+  }
+  try {
+    const path = `/${isTV ? "tv" : "movie"}/${tmdbId}`;
+    const res = await Widget.tmdb.get(path, { params: { language: "zh-CN" } });
+    const d = res && res.data ? res.data : res;
+    if (d && typeof d === "object") {
+      return String(d.name || d.title || d.original_name || d.original_title || "").trim();
+    }
+  } catch (_) {}
+  return "";
+}
+
 async function loadResource(params) {
   const p = params || {};
-  const rawTitle = String(p.seriesName || p.title || p.name || "").trim();
+  console.log("[VOD全局资源] 收到参数:", JSON.stringify(p));
+
+  const seasonNum = parseInt(p.season, 10) || 0;
+  const episodeNum = parseInt(p.episode, 10) || 0;
+  const isTV = p.type === "tv" || p.mediaType === "tv" || seasonNum > 0 || episodeNum > 0;
+  const season = isTV ? (seasonNum || 1) : 0;
+  const episode = isTV ? (episodeNum || 1) : 0;
+  const year = extractYear(p.premiereDate || p.releaseDate || p.year);
+
+  let rawTitle = String(p.seriesName || p.title || p.name || "").trim();
+  if (!rawTitle && (p.tmdbId || p.tmdb_id)) {
+    rawTitle = await resolveTitleFromTmdb(p.tmdbId || p.tmdb_id, isTV);
+  }
   if (!rawTitle) {
     console.log("[VOD全局资源] 缺少片名参数 seriesName/title，跳过");
     return [];
   }
-
-  const seasonNum = parseInt(p.season, 10) || 0;
-  const episodeNum = parseInt(p.episode, 10) || 0;
-  const isTV = p.type === "tv" || seasonNum > 0 || episodeNum > 0;
-  const season = isTV ? (seasonNum || 1) : 0;
-  const episode = isTV ? (episodeNum || 1) : 0;
-  const year = extractYear(p.premiereDate || p.releaseDate || p.year);
 
   // 如果剧名里本身已经带了季数（如从外部传入），拆出纯净主标题
   const titleSeason = extractSeasonNumber(rawTitle);
@@ -445,7 +456,6 @@ async function loadResource(params) {
   };
 
   // 解析用户全局参数
-  const timeoutMs = Math.max(2000, Math.min(15000, parseInt(p.timeoutMs, 10) || 5500));
   const filterRaw = String(p.enabledSources || "").trim();
   let activeSources = VOD_SOURCES;
   if (filterRaw) {
@@ -458,7 +468,7 @@ async function loadResource(params) {
   console.log(`[VOD全局资源] 搜索: title=${rawTitle} type=${isTV ? "tv" : "movie"} S${ctx.season}E${ctx.episode} keywords=${JSON.stringify(keywords)}`);
 
   const settled = await Promise.all(
-    activeSources.map(src => querySource(src, keywords, ctx, timeoutMs).catch(() => null))
+    activeSources.map(src => querySource(src, keywords, ctx).catch(() => null))
   );
 
   const hits = settled.filter(Boolean);
