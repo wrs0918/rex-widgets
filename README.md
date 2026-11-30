@@ -9,7 +9,7 @@
 ### 1. 全网 VOD 全局资源（`vod-global-stream.js`）
 
 - **模块 ID**：`custom.vod.global.stream`
-- **当前版本**：`1.3.0`
+- **当前版本**：`1.3.1`
 - **类型**：纯 `stream` 全局资源模块（`loadResource`）
 - **在线添加链接（Raw）**：
   ```text
@@ -53,7 +53,6 @@
   ```text
   changzhang,baidu,yz1080,jinying
   ```
-- **`timeoutMs`（单源超时）**：默认 `5500`（单位毫秒，范围 `2000`–`15000`），避免慢源拖慢详情页加载。
 
 ---
 
